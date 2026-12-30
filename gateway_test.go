@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -10,10 +9,9 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
-func testGateway(t *testing.T, upstream http.HandlerFunc, transforms Transformers) http.Handler {
+func testGateway(t *testing.T, upstream http.HandlerFunc, factory func() Transformer) http.Handler {
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
@@ -21,7 +19,7 @@ func testGateway(t *testing.T, upstream http.HandlerFunc, transforms Transformer
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newGateway(base, transforms)
+	return newGateway(base, factory)
 }
 
 func TestForwardChat(t *testing.T) {
@@ -40,7 +38,7 @@ func TestForwardChat(t *testing.T) {
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(429)
 		io.WriteString(w, reply)
-	}, Transformers{})
+	}, newChatTransformer)
 	req := httptest.NewRequest("POST", "/v1/chat/completions?trace=1", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer client-key")
 	w := httptest.NewRecorder()
@@ -57,7 +55,7 @@ func TestForwardWithoutAuthorization(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusUnauthorized)
 		io.WriteString(w, "upstream rejected request")
-	}, Transformers{})
+	}, newChatTransformer)
 	w := httptest.NewRecorder()
 	gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"messages":[]}`)))
 	if w.Code != 401 || w.Body.String() != "upstream rejected request" {
@@ -68,7 +66,7 @@ func TestForwardWithoutAuthorization(t *testing.T) {
 func TestUnsupportedRoutesStayLocal(t *testing.T) {
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
-	}, Transformers{})
+	}, newChatTransformer)
 	for _, tc := range []struct {
 		method, path string
 		want         int
@@ -86,40 +84,72 @@ func TestUnsupportedRoutesStayLocal(t *testing.T) {
 	}
 }
 
-func TestTransformFields(t *testing.T) {
-	const body = `{"messages":[{"role":"user","content":"hello"}],"tools":[],"extra":true}`
-	const want = `{"messages":[{"role":"user","content":"你好"}],"tools":[{"type":"function"}],"extra":true}`
-	transforms := Transformers{
-		Tools: func(_ context.Context, raw []byte) ([]byte, error) {
-			if string(raw) != "[]" {
-				t.Fatalf("tools: %s", raw)
-			}
-			return []byte(`[{"type":"function"}]`), nil
-		},
-		Messages: func(_ context.Context, raw []byte) ([]byte, error) {
-			return []byte(strings.Replace(string(raw), "hello", "你好", 1)), nil
-		},
+type testTransformer struct {
+	request  func([]byte) ([]byte, error)
+	response func([]byte) ([]byte, error)
+}
+
+func (t testTransformer) TransformRequest(_ context.Context, body []byte) ([]byte, error) {
+	return t.request(body)
+}
+
+func (t testTransformer) TransformResponse(_ context.Context, body []byte) ([]byte, error) {
+	return t.response(body)
+}
+
+func TestTransformRoundTrip(t *testing.T) {
+	const input = `{"messages":[],"tools":[{"name":"lookup"}]}`
+	const outgoing = `{"messages":[{"role":"system","content":"lookup"}]}`
+	const upstream = `{"content":"ok"}`
+	const result = `{"content":"translated"}`
+	factory := func() Transformer {
+		var sawRequest bool
+		return testTransformer{
+			request: func(body []byte) ([]byte, error) {
+				if sawRequest || string(body) != input {
+					t.Fatalf("unexpected request or reused transformer: %s", body)
+				}
+				sawRequest = true
+				return []byte(outgoing), nil
+			},
+			response: func(body []byte) ([]byte, error) {
+				if !sawRequest || string(body) != upstream {
+					t.Fatalf("missing request state or unexpected response: %s", body)
+				}
+				return []byte(result), nil
+			},
+		}
 	}
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		data, err := io.ReadAll(r.Body)
-		if err != nil || string(data) != want || r.ContentLength != int64(len(want)) {
+		if err != nil || string(data) != outgoing || r.ContentLength != int64(len(outgoing)) {
 			t.Errorf("transformed body %q, length %d, err %v", data, r.ContentLength, err)
 		}
-		w.WriteHeader(204)
-	}, transforms)
-	w := httptest.NewRecorder()
-	gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
-	if w.Code != 204 {
-		t.Fatalf("got %d: %s", w.Code, w.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", "old")
+		w.Header().Set("X-Request-ID", "req-1")
+		io.WriteString(w, upstream)
+	}, factory)
+	for range 2 {
+		w := httptest.NewRecorder()
+		gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(input)))
+		if w.Code != 200 || w.Body.String() != result || w.Result().ContentLength != int64(len(result)) {
+			t.Fatalf("bad response: %d %s %v", w.Code, w.Body, w.Header())
+		}
+		if w.Header().Get("ETag") != "" || w.Header().Get("X-Request-ID") != "req-1" {
+			t.Fatalf("bad response headers: %v", w.Header())
+		}
 	}
 }
 
 func TestFailedTransformStopsForwarding(t *testing.T) {
 	gateway := testGateway(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("forwarded a rejected request")
-	}, Transformers{Tools: func(context.Context, []byte) ([]byte, error) {
-		return nil, errors.New("private details")
-	}})
+	}, func() Transformer {
+		return testTransformer{request: func([]byte) ([]byte, error) {
+			return nil, errors.New("private details")
+		}}
+	})
 	for _, body := range []string{`{"tools":[]}`, `{"tools":`} {
 		w := httptest.NewRecorder()
 		gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
@@ -129,34 +159,55 @@ func TestFailedTransformStopsForwarding(t *testing.T) {
 	}
 }
 
-func TestStreamBeforeUpstreamFinishes(t *testing.T) {
-	release := make(chan struct{})
+func TestFailedResponseTransform(t *testing.T) {
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: first\n\n")
-		w.(http.Flusher).Flush()
-		select {
-		case <-release:
-			io.WriteString(w, "data: [DONE]\n\n")
-		case <-r.Context().Done():
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":"private"}`)
+	}, func() Transformer {
+		return testTransformer{
+			request:  func(body []byte) ([]byte, error) { return body, nil },
+			response: func([]byte) ([]byte, error) { return nil, errors.New("private details") },
 		}
-	}, Transformers{})
-	server := httptest.NewServer(gateway)
-	defer server.Close()
-	client := &http.Client{Timeout: 5 * time.Second}
-	res, err := client.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true,"messages":[]}`))
-	if err != nil {
-		t.Fatal(err)
+	})
+	w := httptest.NewRecorder()
+	gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`)))
+	if w.Code != 502 || strings.Contains(w.Body.String(), "private") {
+		t.Fatalf("bad response: %d %s", w.Code, w.Body)
 	}
-	defer res.Body.Close()
-	reader := bufio.NewReader(res.Body)
-	first, err := reader.ReadString('\n')
-	close(release)
-	if err != nil || first != "data: first\n" {
-		t.Fatalf("first event %q: %v", first, err)
+}
+
+func TestNonStreamingChat(t *testing.T) {
+	const input = `{"stream":true,"stream_options":{"include_usage":true},"messages":[],"extra":1234567890123456789}`
+	const want = `{"stream":false,"messages":[],"extra":1234567890123456789}`
+	const answer = `{"choices":[{"message":{"content":"ok"}}]}`
+	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != want || r.ContentLength != int64(len(want)) {
+			t.Errorf("expected non-streaming request, got %s (length %d): %v", raw, r.ContentLength, err)
+		}
+		if r.Header.Get("Accept") != "application/json" {
+			t.Errorf("unexpected Accept: %s", r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		io.WriteString(w, answer)
+	}, newChatTransformer)
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(input))
+	req.Header.Set("Accept", "text/event-stream")
+	w := httptest.NewRecorder()
+	gateway.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != answer {
+		t.Fatalf("unexpected reply: %d %s", w.Code, w.Body)
 	}
-	rest, err := io.ReadAll(reader)
-	if err != nil || string(rest) != "\ndata: [DONE]\n\n" {
-		t.Fatalf("stream end %q: %v", rest, err)
+}
+
+func TestUnexpectedSSE(t *testing.T) {
+	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}, newChatTransformer)
+	w := httptest.NewRecorder()
+	gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "data:") {
+		t.Fatalf("unexpected SSE forwarded: %d %s", w.Code, w.Body)
 	}
 }

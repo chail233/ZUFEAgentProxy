@@ -1,6 +1,6 @@
 # ZUFEAgentProxy
 
-ZUFEAgent 平台的代理，仅转发 `POST /v1/chat/completions`，支持普通和流式响应。
+ZUFEAgent 平台的代理，仅支持非流式 `POST /v1/chat/completions`。
 
 ## 使用方法
 
@@ -10,9 +10,11 @@ ZUFEAgent 平台的代理，仅转发 `POST /v1/chat/completions`，支持普通
 go run .
 ```
 
-在 OpenAI 兼容客户端中选择 Chat Completions 模式，手动填写模型名，并配置以下两项。
+在 OpenAI 兼容客户端中选择 Chat Completions 模式，关闭流式输出，手动填写模型名，并配置以下两项。
 
 - **Base URL** 设为 `http://127.0.0.1:4433/v1`
 - **API Key** 填写你的 ZUFEAgent 平台密钥
+
+即使客户端发送 `stream: true`，代理也会改为非流式请求并返回完整 JSON。
 
 首次启动会自动生成 `config.json`。如需更改监听地址或端口，修改 `host` 和 `port` 后重启代理。

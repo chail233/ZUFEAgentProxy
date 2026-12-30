@@ -21,7 +21,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              cfg.listenAddr(),
-		Handler:           newGateway(base, Transformers{}),
+		Handler:           newGateway(base, newChatTransformer),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
