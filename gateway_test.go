@@ -28,7 +28,7 @@ func TestForwardChat(t *testing.T) {
 	const body = `{ "messages": [], "tools": [], "vendor_option": 1234567890123456789 }`
 	const reply = `{"error":{"message":"busy"}}`
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.RequestURI != "/api/chat/completions?trace=1" {
+		if r.Method != "POST" || r.RequestURI != "/api/v1/chat/completions?trace=1" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.RequestURI)
 		}
 		if auth := r.Header.Values("Authorization"); len(auth) != 1 || auth[0] != "Bearer client-key" {
@@ -59,9 +59,30 @@ func TestForwardWithoutAuthorization(t *testing.T) {
 		io.WriteString(w, "upstream rejected request")
 	}, Transformers{})
 	w := httptest.NewRecorder()
-	gateway.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
+	gateway.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"messages":[]}`)))
 	if w.Code != 401 || w.Body.String() != "upstream rejected request" {
 		t.Fatalf("expected upstream rejection, got %d %s", w.Code, w.Body)
+	}
+}
+
+func TestUnsupportedRoutesStayLocal(t *testing.T) {
+	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+	}, Transformers{})
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/v1/models", http.StatusNotFound},
+		{"POST", "/v1/responses", http.StatusNotFound},
+		{"POST", "/v1/embeddings", http.StatusNotFound},
+		{"GET", "/v1/chat/completions", http.StatusMethodNotAllowed},
+	} {
+		w := httptest.NewRecorder()
+		gateway.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.want {
+			t.Errorf("%s %s: got %d, want %d", tc.method, tc.path, w.Code, tc.want)
+		}
 	}
 }
 

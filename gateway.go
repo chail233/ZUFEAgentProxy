@@ -17,11 +17,9 @@ func newGateway(base *url.URL, transforms Transformers) http.Handler {
 		},
 	}
 
-	forward := http.StripPrefix("/v1", proxy)
+	// 上游基址以 /api 结尾，保留客户端的 /v1 路径。
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", forward)
-	mux.Handle("POST /v1/chat/completions", transforms.wrap(forward))
-	mux.Handle("POST /v1/responses", Transformers{Tools: transforms.Tools}.wrap(forward))
+	mux.Handle("POST /v1/chat/completions", transforms.wrap(proxy))
 	return mux
 }
 
