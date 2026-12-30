@@ -24,6 +24,7 @@ func testGateway(t *testing.T, upstream http.HandlerFunc, factory func() Transfo
 
 func TestForwardChat(t *testing.T) {
 	const body = `{ "messages": [], "tools": [], "vendor_option": 1234567890123456789 }`
+	const want = `{ "messages": [], "vendor_option": 1234567890123456789 }`
 	const reply = `{"error":{"message":"busy"}}`
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.RequestURI != "/api/v1/chat/completions?trace=1" {
@@ -32,7 +33,7 @@ func TestForwardChat(t *testing.T) {
 		if auth := r.Header.Values("Authorization"); len(auth) != 1 || auth[0] != "Bearer client-key" {
 			t.Error("client credentials were not preserved")
 		}
-		if data, err := io.ReadAll(r.Body); err != nil || string(data) != body {
+		if data, err := io.ReadAll(r.Body); err != nil || string(data) != want {
 			t.Errorf("unexpected body %q: %v", data, err)
 		}
 		w.Header().Set("Retry-After", "5")
