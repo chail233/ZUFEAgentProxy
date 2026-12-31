@@ -19,6 +19,10 @@ import (
 const maxBodyBytes = 32 << 20
 
 func newGateway(base *url.URL, newTransformer func() Transformer) http.Handler {
+	return newGatewayWithTransport(base, newTransformer, http.DefaultTransport)
+}
+
+func newGatewayWithTransport(base *url.URL, newTransformer func() Transformer, transport http.RoundTripper) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		transformer := newTransformer()
@@ -33,7 +37,7 @@ func newGateway(base *url.URL, newTransformer func() Transformer) http.Handler {
 				p.Out.Header.Set("Accept", "application/json")
 				p.Out.Header.Set("Accept-Encoding", "identity")
 			},
-			Transport: &retryTransport{base: http.DefaultTransport, transformer: transformer, original: body},
+			Transport: &retryTransport{base: transport, transformer: transformer, original: body},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				if _, ok := errors.AsType[*toolCallError](err); ok {
 					writeError(w, http.StatusBadGateway, "invalid_tool_call", "Model returned an invalid tool call after two retries")
