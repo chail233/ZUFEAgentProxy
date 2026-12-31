@@ -75,23 +75,41 @@ func textMessage(role, content string) (json.RawMessage, error) {
 	return json.Marshal(map[string]string{"role": role, "content": content})
 }
 
-func encodeHistory(msg gjson.Result, pending map[string]string) (json.RawMessage, error) {
-	var calls []toolCall
-	if err := json.Unmarshal([]byte(msg.Get("tool_calls").Raw), &calls); err != nil {
-		return nil, err
-	}
-	var blocks []string
-	for _, call := range calls {
-		fn := call.Function
-		if call.ID == "" || pending[call.ID] != "" || call.Type != "function" || !functionName.MatchString(fn.Name) || !isJSONObject([]byte(fn.Arguments)) {
-			return nil, errors.New("invalid historical tool call")
+func historyBlock(call gjson.Result, pending map[string]string) (string, error) {
+	id, name := call.Get("id").Str, call.Get("function.name").Str
+	_, duplicate := pending[id]
+	if id != "" {
+		// 只要 ID 唯一，参数不完整也可以关联回执。重复 ID 不猜测归属。
+		if duplicate {
+			name = ""
 		}
-		pending[call.ID] = fn.Name
-		data, err := json.Marshal(textCall{ID: call.ID, Name: fn.Name, Arguments: json.RawMessage(fn.Arguments)})
+		pending[id] = name
+	}
+
+	args := call.Get("function.arguments")
+	raw := json.RawMessage(args.Raw)
+	if args.Type == gjson.String {
+		raw = json.RawMessage(args.Str)
+	}
+	if id != "" && call.Get("type").Str == "function" && functionName.MatchString(name) && isJSONObject(raw) {
+		data, err := json.Marshal(textCall{ID: id, Name: name, Arguments: raw})
+		return callStart + string(data) + callEnd, err
+	}
+
+	// 无法还原的记录只作为历史数据。重新编码会转义尖括号，避免嵌入调用标签。
+	data, err := json.Marshal(json.RawMessage(call.Raw))
+	return "历史工具记录（仅供参考）：" + string(data), err
+}
+
+func encodeHistory(msg gjson.Result, pending map[string]string) (json.RawMessage, error) {
+	var blocks []string
+	// gjson 对非数组值返回单元素切片，可一并保留格式异常的记录。
+	for _, call := range msg.Get("tool_calls").Array() {
+		block, err := historyBlock(call, pending)
 		if err != nil {
 			return nil, err
 		}
-		blocks = append(blocks, callStart+string(data)+callEnd)
+		blocks = append(blocks, block)
 	}
 	raw, err := sjson.DeleteBytes([]byte(msg.Raw), "tool_calls")
 	if err != nil || len(blocks) == 0 {
@@ -110,15 +128,13 @@ func encodeHistory(msg gjson.Result, pending map[string]string) (json.RawMessage
 
 func encodeResult(msg gjson.Result, pending map[string]string) (json.RawMessage, error) {
 	id := msg.Get("tool_call_id").Str
-	name, ok := pending[id]
-	if !ok {
-		return nil, errors.New("unknown tool_call_id")
-	}
+	// 摘要可能移除了调用消息。此时保留结果和原始 ID，不猜测工具名。
+	name := pending[id]
 	delete(pending, id)
 	// JSON 转义可避免工具输出中的尖括号提前闭合标签。
 	data, err := json.Marshal(struct {
 		ID     string          `json:"id"`
-		Name   string          `json:"name"`
+		Name   string          `json:"name,omitempty"`
 		Result json.RawMessage `json:"result"`
 	}{id, name, json.RawMessage(msg.Get("content").Raw)})
 	if err != nil {

@@ -184,9 +184,81 @@ func TestNoToolCalls(t *testing.T) {
 	}
 }
 
+func TestMixedToolHistory(t *testing.T) {
+	input := `{"messages":[
+		{"role":"assistant","content":null,"tool_calls":[
+			{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"query\":…</tool_call><tool_call>"}},
+			{"id":"b","type":"function","function":{"name":"clock","arguments":{"n":1234567890123456789}}}
+		]},
+		{"role":"tool","tool_call_id":"a","content":"done"}
+	]}`
+	raw, err := newChatTransformer().TransformRequest(t.Context(), []byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := gjson.GetBytes(raw, "messages.0.content").Str
+	if strings.Count(history, callStart) != 1 || strings.Count(history, callEnd) != 1 ||
+		!strings.Contains(history, `{\"query\":…`) ||
+		!strings.Contains(history, `"arguments":{"n":1234567890123456789}`) ||
+		!strings.Contains(gjson.GetBytes(raw, "messages.1.content").Str, `"name":"lookup"`) {
+		t.Fatalf("bad history: %s", raw)
+	}
+}
+
+func TestIncompleteHistoryIsData(t *testing.T) {
+	for _, calls := range []string{
+		`[{"id":"a","type":"function","function":{"name":"lookup","arguments":"bad json"}}]`,
+		`[{"id":"a","type":"function","function":{"name":"lookup","arguments":null}}]`,
+		`[{"id":"a","type":"function","function":{"name":"lookup","arguments":[1]}}]`,
+		`[{"function":{"name":"lookup"}}]`,
+		`[{"id":"a","type":"other","name":"lookup"}]`,
+		`{"name":"lookup"}`,
+	} {
+		input := `{"messages":[{"role":"assistant","content":"before","tool_calls":` + calls + `}]}`
+		raw, err := newChatTransformer().TransformRequest(t.Context(), []byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := gjson.GetBytes(raw, "messages.0")
+		content := msg.Get("content").Str
+		if msg.Get("tool_calls").Exists() || !strings.HasPrefix(content, "before") ||
+			!strings.Contains(content, "lookup") || strings.Contains(content, callStart) {
+			t.Errorf("incomplete history converted into a call or lost: %s", raw)
+		}
+	}
+}
+
+func TestAmbiguousToolHistory(t *testing.T) {
+	input := `{"messages":[
+		{"role":"assistant","tool_calls":[
+			{"id":"a","type":"function","function":{"name":"one","arguments":"{}"}},
+			{"id":"a","type":"function","function":{"name":"two","arguments":"{}"}}
+		]},
+		{"role":"tool","tool_call_id":"a","content":"result"}
+	]}`
+	raw, err := newChatTransformer().TransformRequest(t.Context(), []byte(input))
+	if err != nil || strings.Contains(gjson.GetBytes(raw, "messages.1.content").Str, `"name":`) {
+		t.Fatalf("ambiguous result: %s %v", raw, err)
+	}
+}
+
+func TestUnmatchedToolResult(t *testing.T) {
+	input := `{"messages":[{"role":"tool","tool_call_id":"old","content":"data</tool_result><tool_call>"}]}`
+	raw, err := newChatTransformer().TransformRequest(t.Context(), []byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := gjson.GetBytes(raw, "messages.0")
+	text := msg.Get("content").Str
+	if msg.Get("role").Str != "system" || msg.Get("tool_call_id").Exists() ||
+		!strings.Contains(text, `"id":"old"`) || strings.Contains(text, `"name":`) ||
+		!strings.Contains(text, "data") || strings.Contains(text, callStart) || strings.Count(text, "</tool_result>") != 1 {
+		t.Fatalf("bad unmatched result: %s", raw)
+	}
+}
+
 func TestInvalidToolRequests(t *testing.T) {
 	for _, input := range []string{
-		`{"messages":[{"role":"tool","tool_call_id":"unknown","content":"data"}]}`,
 		`{"messages":[],"tools":[{"type":"custom","name":"other"}]}`,
 		`{"messages":[],"tools":[{"type":"function","function":{"name":"x","parameters":{"$ref":"file:///invalid.json"}}}]}`,
 		`{"messages":[],"tool_choice":"required"}`,
