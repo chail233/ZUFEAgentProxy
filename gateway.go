@@ -22,21 +22,23 @@ func newGateway(base *url.URL, newTransformer func() Transformer) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		transformer := newTransformer()
-		if !prepareRequest(w, r, transformer) {
+		body := prepareRequest(w, r, transformer)
+		if body == nil {
 			return
 		}
 
-		// 每次请求的两个回调共享同一个转换器，底层仍复用默认 HTTP 连接池。
 		proxy := httputil.ReverseProxy{
 			Rewrite: func(p *httputil.ProxyRequest) {
 				p.SetURL(base)
 				p.Out.Header.Set("Accept", "application/json")
 				p.Out.Header.Set("Accept-Encoding", "identity")
 			},
-			ModifyResponse: func(resp *http.Response) error {
-				return prepareResponse(r.Context(), resp, transformer)
-			},
+			Transport: &retryTransport{base: http.DefaultTransport, transformer: transformer, original: body},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				if _, ok := errors.AsType[*toolCallError](err); ok {
+					writeError(w, http.StatusBadGateway, "invalid_tool_call", "Model returned an invalid tool call after two retries")
+					return
+				}
 				writeError(w, http.StatusBadGateway, "upstream_error", "Unable to obtain a valid upstream response")
 			},
 		}
@@ -45,36 +47,36 @@ func newGateway(base *url.URL, newTransformer func() Transformer) http.Handler {
 	return mux
 }
 
-func prepareRequest(w http.ResponseWriter, r *http.Request, t Transformer) bool {
+func prepareRequest(w http.ResponseWriter, r *http.Request, t Transformer) []byte {
 	if enc := r.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 		writeError(w, 415, "invalid_request_error", "Expected uncompressed JSON")
-		return false
+		return nil
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeError(w, 413, "invalid_request_error", "Request body too large")
-		return false
+		return nil
 	}
 	if err != nil || !isJSONObject(body) {
 		writeError(w, 400, "invalid_request_error", "Expected a JSON object")
-		return false
+		return nil
 	}
 	body, err = t.TransformRequest(r.Context(), body)
 	if err != nil || !isJSONObject(body) {
 		writeError(w, 400, "invalid_request_error", "Request transformation failed")
-		return false
+		return nil
 	}
 	body, err = disableStreaming(body)
 	if err != nil {
 		writeError(w, 400, "invalid_request_error", "Invalid stream parameters")
-		return false
+		return nil
 	}
 
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.TransferEncoding = nil
 	r.Header.Del("Content-Length")
-	return true
+	return body
 }
 
 func disableStreaming(body []byte) ([]byte, error) {
@@ -113,7 +115,7 @@ func prepareResponse(ctx context.Context, resp *http.Response, t Transformer) er
 		return errors.New("invalid transformed response")
 	}
 
-	// 返回错误时 ReverseProxy 会关闭原始流，成功替换时由这里关闭。
+	// 成功时替换并关闭原始流，失败时由 retryTransport 关闭。
 	resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(result))
 	resp.ContentLength = int64(len(result))

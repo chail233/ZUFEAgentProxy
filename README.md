@@ -139,6 +139,8 @@ ZUFEAgentProxy
 若模型按提示生成有效调用，代理会在响应的 `choices[].message.tool_calls` 中返回标准函数调用对象（含调用 ID、函数名称及 JSON 字符串形式的 arguments），并将 `finish_reason` 设为 `tool_calls`。客户端执行 `add` 后，需保留返回的 assistant 消息，并追加包含相同 `tool_call_id` 和执行结果的 `role: "tool"` 消息。
 
 - 支持 `function` 类型工具、`tool_choice`（auto / none / required / 指定函数）与 `parallel_tool_calls`。
+- 代理可识别包住整个工具调用的 Markdown 代码块，也能解析字符串形式的 JSON 参数。工具调用校验失败或模型漏掉必选调用时，代理会附上纠错提示，最多重试两次。每次客户端请求最多触发三次模型请求，可能增加耗时和用量。
+- 两次纠错后仍然无效时，代理返回 `502 invalid_tool_call`。上游 HTTP 错误直接返回，不触发纠错重试。
 - 代理不执行任何工具，也不提供 MCP Server。是否允许工具执行、如何执行，由客户端负责。
 - 这是基于提示词的工具调用模拟，并非上游模型原生 Function Calling；遵循格式和调用效果取决于模型。客户端应保留权限确认和参数校验。
 
