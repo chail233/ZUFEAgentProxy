@@ -23,6 +23,7 @@ type retryTransport struct {
 	base        http.RoundTripper
 	transformer Transformer
 	original    []byte
+	stream      streamOptions
 }
 
 func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -37,7 +38,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		err = prepareResponse(ctx, resp, t.transformer)
+		err = prepareResponse(ctx, resp, t.transformer, t.stream)
 		if err == nil {
 			return resp, nil
 		}

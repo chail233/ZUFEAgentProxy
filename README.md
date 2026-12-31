@@ -20,5 +20,7 @@ ZUFEAgent 平台的本地代理，让支持 OpenAI Chat Completions 的客户端
 | Base URL | `http://127.0.0.1:4433/v1` |
 | API Key | 你的 ZUFEAgent 平台密钥 |
 | 模型 | 手动填写平台支持的模型名称 |
-| 流式输出 | 关闭 |
+| 流式输出 | 可开启，支持模拟流式（SSE） |
 | 工具调用 | 按需开启 |
+
+开启流式输出后，代理会等待上游返回完整回答并完成工具校验，再将整条回答作为一个 SSE 事件发送，最后发送 `[DONE]`。这不会缩短首字等待时间。设置 `stream_options.include_usage: true` 时，如果上游提供了用量数据，代理会在 `[DONE]` 前单独发送用量事件。

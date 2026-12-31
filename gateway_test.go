@@ -178,7 +178,7 @@ func TestFailedResponseTransform(t *testing.T) {
 }
 
 func TestNonStreamingChat(t *testing.T) {
-	const input = `{"stream":true,"stream_options":{"include_usage":true},"messages":[],"extra":1234567890123456789}`
+	const input = `{"stream":false,"stream_options":{"include_usage":true},"messages":[],"extra":1234567890123456789}`
 	const want = `{"stream":false,"messages":[],"extra":1234567890123456789}`
 	const answer = `{"choices":[{"message":{"content":"ok"}}]}`
 	gateway := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
